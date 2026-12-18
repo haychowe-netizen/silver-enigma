@@ -1,0 +1,124 @@
+name: Build EmberNote Safari Extension IPA
+
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: 'App Name'
+        required: true
+        default: 'EmberNote'
+      bundle_id:
+        description: 'Bundle Identifier (reverse-DNS)'
+        required: true
+        default: 'com.yourname.embernote'
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode version
+        run: |
+          echo "Available Xcode versions:"
+          ls /Applications | grep Xcode
+          xcodebuild -version
+
+      - name: Verify and extract EmberNote-iOS-Safari-Extension.zip
+        run: |
+          set -euo pipefail
+          if [ ! -f "EmberNote-iOS-Safari-Extension.zip" ]; then
+            echo "Error: EmberNote-iOS-Safari-Extension.zip not found in repository root."
+            ls -la
+            exit 1
+          fi
+          rm -rf extension-src ios-project build
+          mkdir -p extension-src ios-project build
+          unzip -q "EmberNote-iOS-Safari-Extension.zip" -d extension-src
+
+          if [ -f "extension-src/manifest.json" ]; then
+            EXT_DIR="extension-src"
+          else
+            MANIFEST_PATH=$(find extension-src -maxdepth 3 -name "manifest.json" | head -n 1)
+            if [ -z "$MANIFEST_PATH" ]; then
+              echo "Error: manifest.json not found inside zip."
+              exit 1
+            fi
+            EXT_DIR=$(dirname "$MANIFEST_PATH")
+          fi
+          echo "EXT_DIR=$EXT_DIR" >> "$GITHUB_ENV"
+          echo "Using extension directory: $EXT_DIR"
+          ls -la "$EXT_DIR"
+
+      - name: Convert Web Extension to iOS Safari Extension Xcode Project
+        run: |
+          set -euo pipefail
+          APP_NAME="${{ github.event.inputs.app_name || 'EmberNote' }}"
+          BUNDLE_ID="${{ github.event.inputs.bundle_id || 'com.yourname.embernote' }}"
+
+          xcrun safari-web-extension-converter "$EXT_DIR" \
+            --project-location ios-project \
+            --app-name "$APP_NAME" \
+            --bundle-identifier "$BUNDLE_ID" \
+            --ios-only \
+            --swift \
+            --no-open \
+            --no-prompt \
+            --force
+
+          echo "Generated project structure:"
+          find ios-project -maxdepth 3
+
+      - name: Build unsigned iOS app bundle
+        run: |
+          set -euo pipefail
+          APP_NAME="${{ github.event.inputs.app_name || 'EmberNote' }}"
+          PROJECT_PATH=$(find ios-project -maxdepth 3 -name "*.xcodeproj" | head -n 1)
+
+          if [ -z "$PROJECT_PATH" ]; then
+            echo "Error: .xcodeproj was not generated."
+            exit 1
+          fi
+          echo "Found project: $PROJECT_PATH"
+
+          xcodebuild \
+            -project "$PROJECT_PATH" \
+            -scheme "$APP_NAME" \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package .app into .ipa
+        run: |
+          set -euo pipefail
+          APP_NAME="${{ github.event.inputs.app_name || 'EmberNote' }}"
+          APP_PATH=$(find build/DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+
+          if [ -z "$APP_PATH" ]; then
+            echo "Error: Built .app not found."
+            exit 1
+          fi
+
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/
+          cd build
+          zip -r "${APP_NAME}-unsigned.ipa" Payload
+          ls -lh "${APP_NAME}-unsigned.ipa"
+
+      - name: Upload IPA to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: EmberNote IPA Build #${{ github.run_number }}
+          files: build/*.ipa
+          generate_release_notes: false
